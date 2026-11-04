@@ -1,6 +1,6 @@
 Package: ventoy
-Version: 1.1.17+deepines
-Installed-Size: 24100
+Version: 1.1.18+deepines
+Installed-Size: 24128
 Maintainer: Alvaro Samudio <alvarosamudio@protonmail.com>
 Section: utils
 Architecture: amd64
