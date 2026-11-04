@@ -1,96 +1,89 @@
 #!/bin/bash
-set -e
+# Construye el paquete DEB de una version concreta de Ventoy.
+#
+# Uso: ./scripts/build-deb.sh [VERSION] [DIR_SALIDA]
+#   VERSION     p. ej. 1.1.18 (sin "v"). Por defecto, la ultima publicada.
+#   DIR_SALIDA  donde dejar el .deb (por defecto: dist/)
+#
+# Variables opcionales:
+#   GITHUB_TOKEN    evita el limite de peticiones de la API de GitHub
+#   UPDATE_CONTROL  si vale 1, actualiza Version/Installed-Size en control/control
+#
+# No modifica el repositorio salvo con UPDATE_CONTROL=1: todo se construye
+# en un directorio temporal.
+set -euo pipefail
 
-# Script para construir el paquete DEB de Ventoy localmente
-# Uso: ./scripts/build-deb.sh
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="${1:-}"
+OUT_DIR="$(mkdir -p "${2:-$REPO_DIR/dist}" && cd "${2:-$REPO_DIR/dist}" && pwd)"
 
-echo "=== Ventoy DEB Package Builder ==="
+for cmd in curl jq dpkg-deb md5sum tar; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "Error: falta '$cmd'" >&2; exit 1; }
+done
 
-# Verificar dependencias
-command -v curl >/dev/null 2>&1 || { echo "Error: curl no está instalado"; exit 1; }
-command -v jq >/dev/null 2>&1 || { echo "Error: jq no está instalado"; exit 1; }
-command -v dpkg-deb >/dev/null 2>&1 || { echo "Error: dpkg-deb no está instalado. Instala con: brew install dpkg"; exit 1; }
+api() {
+    local auth=()
+    [ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    curl -fsSL "${auth[@]}" -H "Accept: application/vnd.github+json" "https://api.github.com/$1"
+}
 
-# Obtener la última versión de Ventoy
-echo "Obteniendo información de la última versión de Ventoy..."
-LATEST_RELEASE=$(curl -s https://api.github.com/repos/ventoy/Ventoy/releases/latest)
-VERSION=$(echo "$LATEST_RELEASE" | jq -r '.tag_name' | sed 's/^v//')
-DOWNLOAD_URL=$(echo "$LATEST_RELEASE" | jq -r '.assets[] | select(.name | contains("linux.tar.gz")) | .browser_download_url')
+if [ -z "$VERSION" ]; then
+    RELEASE_JSON=$(api repos/ventoy/Ventoy/releases/latest)
+    VERSION=$(jq -r '.tag_name' <<<"$RELEASE_JSON" | sed 's/^v//')
+else
+    VERSION="${VERSION#v}"
+    RELEASE_JSON=$(api "repos/ventoy/Ventoy/releases/tags/v$VERSION")
+fi
 
-echo "Versión encontrada: $VERSION"
-echo "URL de descarga: $DOWNLOAD_URL"
+DOWNLOAD_URL=$(jq -r '[.assets[] | select(.name | endswith("linux.tar.gz")) | .browser_download_url][0] // empty' <<<"$RELEASE_JSON")
+if [ -z "$DOWNLOAD_URL" ]; then
+    echo "Error: Ventoy $VERSION no publica un ventoy-*-linux.tar.gz" >&2
+    exit 2
+fi
 
-# Descargar Ventoy
-echo "Descargando Ventoy $VERSION..."
-curl -L -o /tmp/ventoy.tar.gz "$DOWNLOAD_URL" --progress-bar
+echo "=== Ventoy $VERSION ==="
+echo "Descarga: $DOWNLOAD_URL"
 
-# Extraer archivo
-echo "Extrayendo archivos..."
-tar -xzf /tmp/ventoy.tar.gz -C /tmp/
-VENTOY_DIR=$(tar -tzf /tmp/ventoy.tar.gz | head -1 | cut -f1 -d"/")
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
 
-# Preparar estructura del paquete usando directorio temporal
-echo "Preparando estructura del paquete..."
-BUILD_DIR="build_temp"
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR/opt/apps/ventoy"
+curl -fL --retry 3 -o "$WORK/ventoy.tar.gz" "$DOWNLOAD_URL"
+tar -xzf "$WORK/ventoy.tar.gz" -C "$WORK"
+VENTOY_DIR=$(find "$WORK" -mindepth 1 -maxdepth 1 -type d -name 'ventoy-*' | head -1)
+[ -d "$VENTOY_DIR" ] || { echo "Error: no se encontro el directorio ventoy-* en el tarball" >&2; exit 1; }
 
-# Copiar archivos de Ventoy
-cp -r /tmp/$VENTOY_DIR/* "$BUILD_DIR/opt/apps/ventoy/"
+PKG_NAME="ventoy_${VERSION}+deepines_amd64"
+PKG="$WORK/$PKG_NAME"
+mkdir -p "$PKG/DEBIAN" "$PKG/opt/apps/ventoy"
 
-# Copiar estructura de datos existente (iconos, desktop, etc)
-cp -r data/usr "$BUILD_DIR/"
+cp -a "$VENTOY_DIR"/. "$PKG/opt/apps/ventoy/"
+cp -a "$REPO_DIR/data/usr" "$PKG/"
+find "$PKG/opt/apps/ventoy" -name '*.sh' -exec chmod +x {} +
+chmod +x "$PKG"/opt/apps/ventoy/VentoyGUI.* 2>/dev/null || true
 
-# Establecer permisos
-echo "Estableciendo permisos..."
-find "$BUILD_DIR/opt/apps/ventoy" -name "*.sh" -exec chmod +x {} \;
-chmod +x "$BUILD_DIR/opt/apps/ventoy/VentoyGUI."* 2>/dev/null || true
+INSTALLED_SIZE=$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)
 
-# Calcular tamaño instalado
-echo "Calculando tamaño instalado..."
-INSTALLED_SIZE=$(du -sk "$BUILD_DIR" | cut -f1)
-echo "Tamaño instalado: $INSTALLED_SIZE KB"
+# Metadatos: copia de control/ con la version de este paquete
+for f in control postinst prerm; do
+    [ -f "$REPO_DIR/control/$f" ] && cp "$REPO_DIR/control/$f" "$PKG/DEBIAN/$f"
+done
+chmod 755 "$PKG/DEBIAN/postinst" "$PKG/DEBIAN/prerm" 2>/dev/null || true
+sed -i "s/^Version:.*/Version: ${VERSION}+deepines/" "$PKG/DEBIAN/control"
+sed -i "s/^Installed-Size:.*/Installed-Size: ${INSTALLED_SIZE}/" "$PKG/DEBIAN/control"
+# Campos vacios como "Conflicts:" no son validos en un control binario
+sed -i '/^[A-Za-z-]*:[[:space:]]*$/d' "$PKG/DEBIAN/control"
 
-# Actualizar archivo control
-echo "Actualizando archivo control..."
-sed -i.bak "s/^Version:.*/Version: $VERSION-1+deepines/" control/control
-sed -i.bak "s/^Installed-Size:.*/Installed-Size: $INSTALLED_SIZE/" control/control
-rm -f control/control.bak
+# md5sums con rutas relativas sin "./" (formato de dpkg)
+(cd "$PKG" && find . -path ./DEBIAN -prune -o -type f -printf '%P\0' | sort -z | xargs -0 md5sum) > "$PKG/DEBIAN/md5sums"
 
-# Generar checksums MD5
-echo "Generando checksums MD5..."
-cd "$BUILD_DIR"
-find . -type f -exec md5sum {} \; > ../control/md5sums
-cd ..
+dpkg-deb -Zxz -z9 --build --root-owner-group "$PKG" "$OUT_DIR/$PKG_NAME.deb" >/dev/null
 
-# Construir paquete DEB
-echo "Construyendo paquete DEB..."
-PACKAGE_NAME="ventoy_${VERSION}-1+deepines_amd64"
-rm -rf "$PACKAGE_NAME"
-mkdir -p "$PACKAGE_NAME/DEBIAN"
-cp -r control/* "$PACKAGE_NAME/DEBIAN/"
-cp -r "$BUILD_DIR"/* "$PACKAGE_NAME/"
+if [ "${UPDATE_CONTROL:-0}" = "1" ]; then
+    sed -i "s/^Version:.*/Version: ${VERSION}+deepines/" "$REPO_DIR/control/control"
+    sed -i "s/^Installed-Size:.*/Installed-Size: ${INSTALLED_SIZE}/" "$REPO_DIR/control/control"
+fi
 
-dpkg-deb --build --root-owner-group "$PACKAGE_NAME"
-
-# Verificar el paquete
-echo ""
-echo "=== Información del Paquete ==="
-dpkg-deb --info "${PACKAGE_NAME}.deb"
-echo ""
-echo "=== Tamaño del Paquete ==="
-ls -lh "${PACKAGE_NAME}.deb"
-
-# Limpiar archivos temporales
-echo ""
-echo "Limpiando archivos temporales..."
-rm -rf /tmp/ventoy.tar.gz /tmp/$VENTOY_DIR
-rm -rf "$BUILD_DIR" "$PACKAGE_NAME"
-
-echo ""
-echo "=== ¡Construcción completada! ==="
-echo "Paquete generado: ${PACKAGE_NAME}.deb"
-echo ""
-echo "Para instalar:"
-echo "  sudo dpkg -i ${PACKAGE_NAME}.deb"
-echo "  sudo apt-get install -f"
+echo
+dpkg-deb --info "$OUT_DIR/$PKG_NAME.deb" | sed -n '/Package:/,/Description:/p'
+ls -lh "$OUT_DIR/$PKG_NAME.deb"
+echo "PACKAGE_FILE=$OUT_DIR/$PKG_NAME.deb"

@@ -1,160 +1,140 @@
 name: Build Ventoy DEB Package
 
+# Funcionamiento autonomo:
+# - Se ejecuta a diario y empaqueta TODAS las versiones de Ventoy publicadas
+#   (desde MIN_VERSION) que aun no tengan release aqui, no solo la "latest".
+# - En cada ejecucion se reactiva a si mismo via API: GitHub desactiva los
+#   workflows programados tras 60 dias sin actividad en el repo, y eso fue lo
+#   que impidio empaquetar Ventoy 1.1.18.
+# - A mano (Run workflow) se puede forzar una version concreta.
 on:
-  workflow_dispatch: # Permite ejecución manual
   schedule:
-    - cron: "0 0 * * 0" # Ejecutar semanalmente los domingos a medianoche
+    - cron: "17 3 * * *"  # todos los dias a las 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version concreta a (re)construir, p. ej. 1.1.18. Vacio = todas las que falten"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ventoy-deb
+  cancel-in-progress: false
+
+env:
+  MIN_VERSION: "1.1.10"  # primera version empaquetada en este repo
 
 jobs:
-  build:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.find.outputs.versions }}
+      latest: ${{ steps.find.outputs.latest }}
+    steps:
+      - name: Keep this workflow enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/build-deb.yml/enable" \
+            && echo "Workflow reactivado (evita disabled_inactivity)" \
+            || echo "::warning::No se pudo reactivar el workflow"
 
+      - name: Find Ventoy versions to package
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          latest=$(gh api repos/ventoy/Ventoy/releases/latest --jq '.tag_name' | sed 's/^v//')
+
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            todo="${INPUT_VERSION#v}"
+          else
+            # Versiones estables de Ventoy con tarball de Linux
+            gh api --paginate repos/ventoy/Ventoy/releases \
+              --jq '.[] | select(.draft | not) | select(.prerelease | not)
+                    | select([.assets[].name | endswith("linux.tar.gz")] | any)
+                    | .tag_name' | sed 's/^v//' | sort -uV > upstream.txt
+            # Releases ya publicadas en este repo
+            gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName \
+              --jq '.[].tagName' | sed 's/^v//' | sort -u > mine.txt
+            sort -u upstream.txt -o upstream.txt
+            # Pendientes = upstream >= MIN_VERSION y sin release aqui
+            todo=$(comm -23 upstream.txt mine.txt | sort -V \
+              | while read -r v; do
+                  [ "$(printf '%s\n%s\n' "$MIN_VERSION" "$v" | sort -V | head -1)" = "$MIN_VERSION" ] && echo "$v"
+                done || true)
+          fi
+
+          versions=$(printf '%s\n' $todo | sed '/^$/d' | jq -R . | jq -sc .)
+          echo "Ultima version de Ventoy: $latest"
+          echo "Versiones a empaquetar: $versions"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.versions != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1  # en orden, para que las releases queden ordenadas
+      matrix:
+        version: ${{ fromJSON(needs.plan.outputs.versions) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget curl jq dpkg-dev
-
-      - name: Get latest Ventoy version
-        id: ventoy_version
-        run: |
-          LATEST_RELEASE=$(curl -s https://api.github.com/repos/ventoy/Ventoy/releases/latest)
-          VERSION=$(echo "$LATEST_RELEASE" | jq -r '.tag_name' | sed 's/^v//')
-          DOWNLOAD_URL=$(echo "$LATEST_RELEASE" | jq -r '.assets[] | select(.name | contains("linux.tar.gz")) | .browser_download_url')
-
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "download_url=$DOWNLOAD_URL" >> $GITHUB_OUTPUT
-          echo "Latest Ventoy version: $VERSION"
-          echo "Download URL: $DOWNLOAD_URL"
-
-      - name: Download and extract Ventoy
-        run: |
-          wget -O ventoy.tar.gz "${{ steps.ventoy_version.outputs.download_url }}"
-          tar -xzf ventoy.tar.gz
-
-          # Obtener el nombre del directorio extraído (buscar ventoy-*)
-          VENTOY_DIR=$(ls -d ventoy-* 2>/dev/null | head -1)
-
-          # Verificar que se obtuvo un nombre válido
-          if [ -z "$VENTOY_DIR" ] || [ ! -d "$VENTOY_DIR" ]; then
-            echo "Error: No se pudo encontrar el directorio de Ventoy"
-            echo "Contenido del directorio actual:"
-            ls -la
-            exit 1
-          fi
-
-          echo "VENTOY_DIR=$VENTOY_DIR" >> $GITHUB_ENV
-          echo "Ventoy directory found: $VENTOY_DIR"
-          echo "Contents:"
-          ls -la "$VENTOY_DIR" | head -10
-
-      - name: Prepare package structure
-        run: |
-          # Crear directorio temporal para construcción
-          BUILD_DIR="build_temp"
-          rm -rf "$BUILD_DIR"
-          mkdir -p "$BUILD_DIR/opt/apps/ventoy"
-
-          # Copiar archivos de Ventoy
-          cp -r $VENTOY_DIR/* "$BUILD_DIR/opt/apps/ventoy/"
-
-          # Copiar estructura de datos existente (iconos, desktop, etc)
-          cp -r data/usr "$BUILD_DIR/"
-
-          # Establecer permisos correctos
-          find "$BUILD_DIR/opt/apps/ventoy" -name "*.sh" -exec chmod +x {} \;
-          chmod +x "$BUILD_DIR/opt/apps/ventoy/VentoyGUI."* 2>/dev/null || true
-
-          echo "BUILD_DIR=$BUILD_DIR" >> $GITHUB_ENV
-
-      - name: Calculate installed size
-        id: package_size
-        run: |
-          INSTALLED_SIZE=$(du -sk $BUILD_DIR | cut -f1)
-          echo "installed_size=$INSTALLED_SIZE" >> $GITHUB_OUTPUT
-          echo "Installed size: $INSTALLED_SIZE KB"
-
-      - name: Update control file
-        run: |
-          VERSION="${{ steps.ventoy_version.outputs.version }}"
-          INSTALLED_SIZE="${{ steps.package_size.outputs.installed_size }}"
-
-          sed -i "s/^Version:.*/Version: $VERSION+deepines/" control/control
-          sed -i "s/^Installed-Size:.*/Installed-Size: $INSTALLED_SIZE/" control/control
-
-      - name: Commit updated version files
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add control/control linglong.yaml
-          git diff --staged --quiet || git commit -m "chore: bump version to ${{ steps.ventoy_version.outputs.version }}"
-          git push
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate MD5 checksums
-        run: |
-          cd $BUILD_DIR
-          find . -type f -exec md5sum {} \; > ../control/md5sums
-          cd ..
+          sudo apt-get install -y --no-install-recommends jq dpkg-dev
 
       - name: Build DEB package
+        id: deb
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UPDATE_CONTROL: ${{ matrix.version == needs.plan.outputs.latest && '1' || '0' }}
         run: |
-          VERSION="${{ steps.ventoy_version.outputs.version }}"
-          PACKAGE_NAME="ventoy_${VERSION}+deepines_amd64"
-
-          # Crear estructura para dpkg-deb
-          mkdir -p "$PACKAGE_NAME/DEBIAN"
-          cp -r control/* "$PACKAGE_NAME/DEBIAN/"
-          cp -r $BUILD_DIR/* "$PACKAGE_NAME/"
-
-          # Construir el paquete
-          dpkg-deb -Zxz -z9 --build --root-owner-group "$PACKAGE_NAME"
-
-          # Guardar información del paquete
-          echo "PACKAGE_FILE=${PACKAGE_NAME}.deb" >> $GITHUB_ENV
-          echo "PACKAGE_NAME=${PACKAGE_NAME}" >> $GITHUB_ENV
-
-          # Verificar el paquete
-          echo "=== Package Info ==="
-          dpkg-deb --info "${PACKAGE_NAME}.deb"
-          echo ""
-          echo "=== Package Contents (first 20 files) ==="
-          dpkg-deb --contents "${PACKAGE_NAME}.deb" | head -20
-          echo ""
-          echo "=== Package Size ==="
-          ls -lh "${PACKAGE_NAME}.deb"
+          ./scripts/build-deb.sh "${{ matrix.version }}" dist | tee build.log
+          grep '^PACKAGE_FILE=' build.log | tail -1 | sed 's#^PACKAGE_FILE=.*/#file=#' >> "$GITHUB_OUTPUT"
 
       - name: Upload DEB package as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.1
         with:
-          name: ventoy-deb-${{ steps.ventoy_version.outputs.version }}
-          path: "*.deb"
+          name: ventoy-deb-${{ matrix.version }}
+          path: dist/*.deb
           retention-days: 90
           compression-level: 0
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3.0.2
         with:
-          tag_name: v${{ steps.ventoy_version.outputs.version }}
-          name: Ventoy ${{ steps.ventoy_version.outputs.version }} - Paquete DEB
+          tag_name: v${{ matrix.version }}
+          target_commitish: ${{ github.sha }}
+          name: Ventoy ${{ matrix.version }} - Paquete DEB
+          # Solo la version mas reciente de Ventoy se marca como "Latest"
+          make_latest: ${{ matrix.version == needs.plan.outputs.latest && 'true' || 'false' }}
+          files: dist/*.deb
+          fail_on_unmatched_files: true
           body: |
-            # 📦 Ventoy ${{ steps.ventoy_version.outputs.version }} - Paquete DEB para Deepin/Debian/Ubuntu
+            # 📦 Ventoy ${{ matrix.version }} - Paquete DEB para Deepin/Debian/Ubuntu
 
-            Paquete Debian construido automáticamente desde la [versión oficial de Ventoy](https://github.com/ventoy/Ventoy/releases/tag/v${{ steps.ventoy_version.outputs.version }}).
+            Paquete Debian construido automáticamente desde la [versión oficial de Ventoy](https://github.com/ventoy/Ventoy/releases/tag/v${{ matrix.version }}).
 
             ## 📥 Instalación
 
             ```bash
             # Descargar el paquete
-            wget https://github.com/deepin-espanol/ventoy/releases/download/v${{ steps.ventoy_version.outputs.version }}/${{ env.PACKAGE_FILE }}
+            wget https://github.com/${{ github.repository }}/releases/download/v${{ matrix.version }}/${{ steps.deb.outputs.file }}
 
             # Instalar
-            sudo dpkg -i ${{ env.PACKAGE_FILE }}
-            sudo apt-get install -f
+            sudo apt install ./${{ steps.deb.outputs.file }}
             ```
 
             ## 🚀 Uso
@@ -165,7 +145,7 @@ jobs:
 
             ## 📋 Información del Paquete
 
-            - **Versión**: ${{ steps.ventoy_version.outputs.version }}+deepines
+            - **Versión**: ${{ matrix.version }}+deepines
             - **Arquitectura**: amd64
             - **Mantenedor**: Deepin en Español
             - **Licencia**: GPL v3+
@@ -175,9 +155,19 @@ jobs:
             - [Ventoy Oficial](https://www.ventoy.net/)
             - [Repositorio Ventoy](https://github.com/ventoy/Ventoy)
             - [Documentación](https://www.ventoy.net/en/doc_start.html)
-          files: "*.deb"
-          draft: false
-          prerelease: false
-          make_latest: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Solo tras compilar y publicar con exito, y solo para la ultima version:
+      # deja control/control con la version vigente (tambien cuenta como actividad).
+      - name: Commit updated control file
+        if: matrix.version == needs.plan.outputs.latest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add control/control
+          if git diff --staged --quiet; then
+            echo "control/control ya estaba al dia"
+          else
+            git commit -m "chore: bump version to ${{ matrix.version }}"
+            git pull --rebase
+            git push
+          fi

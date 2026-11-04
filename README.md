@@ -1,10 +1,10 @@
 # Ventoy DEB Package Builder
 
-Sistema automatizado para construir paquetes `.deb` de Ventoy usando GitHub Actions. Este proyecto descarga automáticamente la última versión de Ventoy desde el repositorio oficial y crea un paquete Debian listo para instalar.
+Sistema automatizado para construir paquetes `.deb` de Ventoy usando GitHub Actions. Cada vez que Ventoy publica una versión nueva, este proyecto la detecta automáticamente y crea su paquete Debian listo para instalar, sin intervención manual.
 
 ## Características
 
-- ✅ Descarga automática de la última versión de Ventoy
+- ✅ Un paquete `.deb` por cada versión de Ventoy (también las intermedias)
 - ✅ Construcción automatizada con GitHub Actions
 - ✅ Versionamiento dinámico basado en la versión oficial
 - ✅ Generación de checksums MD5
@@ -32,26 +32,30 @@ Si prefieres construir el paquete localmente:
 # Instalar dependencias
 sudo apt-get install wget curl jq dpkg-dev
 
-# Ejecutar script de construcción
-chmod +x scripts/build-deb.sh
+# Última versión de Ventoy (el .deb queda en dist/)
 ./scripts/build-deb.sh
 
+# O una versión concreta
+./scripts/build-deb.sh 1.1.18
+
 # Instalar el paquete generado
-sudo dpkg -i ventoy_*_amd64.deb
+sudo apt install ./dist/ventoy_*_amd64.deb
 ```
 
 ## GitHub Actions Workflow
 
-El workflow se ejecuta automáticamente:
+El workflow es autónomo:
 
-- **Semanalmente**: Todos los domingos a medianoche (UTC)
-- **Manualmente**: Desde la pestaña "Actions" en GitHub
+- **A diario** (03:17 UTC) compara las versiones publicadas de Ventoy con las releases de este repositorio y empaqueta **todas las que falten**, no solo la última. Si un día no hay versiones nuevas, no hace nada.
+- **Se mantiene activo solo**: GitHub desactiva los workflows programados tras 60 días sin actividad en el repositorio; el workflow se reactiva a sí mismo en cada ejecución para que esto no ocurra.
+- Solo la versión más reciente de Ventoy se marca como *Latest*, y tras publicarla se actualiza `control/control`.
+- **Manualmente**: desde la pestaña "Actions", opcionalmente indicando una versión concreta para reconstruirla.
 
 ### Ejecución Manual
 
 1. Ve a la pestaña **Actions** en GitHub
 2. Selecciona el workflow "Build Ventoy DEB Package"
-3. Haz clic en "Run workflow"
+3. Haz clic en "Run workflow" (deja *version* vacío para empaquetar todo lo pendiente, o escribe p. ej. `1.1.18`)
 4. Espera a que se complete la construcción
 5. Descarga el artifact o ve a Releases
 
